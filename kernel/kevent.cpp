@@ -416,9 +416,9 @@ bool is_sock_connecting(int fd) {
   if (connect_started(fd)) return true;
   // An accepted or inherited socket can already be connected without a local connect.
   if (waiting_socket(fd)) return false;
-  // A TCP socket duplicated via dup/dup2/dup3/F_DUPFD (or inherited across fork, or above
-  // kSockBits) while in non-blocking connect() is in TCP_SYN_SENT, where getpeername() still
-  // returns ENOTCONN. Query TCP_INFO directly so EVFILT_SOCK arms on it too.
+  // A TCP socket duplicated or inherited while in non-blocking connect() is in
+  // TCP_SYN_SENT, where getpeername() still returns ENOTCONN. Query TCP_INFO directly
+  // so EVFILT_SOCK arms on it too, while keeping closed and listening TCP sockets quiet.
   struct tcp_info ti{};
   socklen_t tilen = sizeof ti;
   if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &tilen) == 0 && tilen >= 1) {
@@ -429,10 +429,6 @@ bool is_sock_connecting(int fd) {
     }
     return false;
   }
-  // Below kSockBits, non-TCP sockets (including emulated PF_SYSTEM AF_UNIX socketpairs,
-  // which are pre-connected on the host before the guest calls connect()) rely solely on
-  // the bitmap so unconnected control sockets stay quiet.
-  if (fd < kSockBits) return false;
   sockaddr_storage ss{};
   socklen_t len = sizeof ss;
   return getpeername(fd, reinterpret_cast<sockaddr*>(&ss), &len) == 0;

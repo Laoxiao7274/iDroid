@@ -1181,6 +1181,7 @@ Sys open_socket(int domain, int type, int protocol) {
     if (keep < 0) { close(pair[0]); return Sys::fail(d::EMFILE_); }
     set_inert_ctl(pair[0], true);
     ctl_register(pair[0], keep);
+    kevent::socket_waiting(pair[0]);
     return Sys::ok(pair[0]);
   }
   ILOG(kMissing, "socket domain %d type %d protocol %d (%s)", domain, type, protocol, g_exe_path);
@@ -2368,6 +2369,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
           memcpy(&ctl_id, gp<uint8_t>(a[1]) + 4, 4);
           ctl_connect(fd, ctl_id);
         }
+        kevent::socket_connecting(fd);
         *out = Sys::ok();  // PF_SYSTEM control socket
       } else if (e) *out = Sys::fail(e);
       else {

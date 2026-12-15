@@ -355,8 +355,9 @@ out:
 }
 
 // EVFILT_SOCK must stay armed across dup / F_DUPFD_CLOEXEC after connect() (including
-// descriptors >= 1024), while listening sockets, unconnected PF_SYSTEM control sockets,
-// and unconnected streams reusing a released fileport descriptor must stay quiet.
+// descriptors >= 1024 and non-TCP Unix socketpairs), while listening sockets, unconnected
+// PF_SYSTEM control sockets, and unconnected streams reusing a released fileport
+// descriptor must stay quiet.
 static int evfilt_sock_through_dup(void) {
   enum { sock_filter = -13, connected = 0x800, disconnected = 0x1000 };
   struct sockaddr_in addr = {.sin_len = sizeof addr, .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
@@ -364,7 +365,7 @@ static int evfilt_sock_through_dup(void) {
   struct timespec none = {0, 50000000}, wait = {3, 0};
   struct kevent64_s ev;
   int kq = kqueue(), ls = socket(AF_INET, SOCK_STREAM, 0), ctl = socket(32 /*PF_SYSTEM*/, SOCK_DGRAM, 2 /*SYSPROTO_CONTROL*/);
-  int c = -1, c_lo = -1, c_hi = -1, s = -1, u = -1, u2 = -1, bad = 1;
+  int c = -1, c_lo = -1, c_hi = -1, s = -1, u = -1, u2 = -1, sp[2] = {-1, -1}, sp_hi = -1, bad = 1;
   if (kq < 0 || ls < 0 || ctl < 0 || bind(ls, (struct sockaddr*)&addr, size) || listen(ls, 4) ||
       getsockname(ls, (struct sockaddr*)&addr, &size)) {
     perror("EVFILT_SOCK dup: setup");
@@ -390,10 +391,9 @@ static int evfilt_sock_through_dup(void) {
   }
   c_lo = dup(c);
   c_hi = fcntl(c, F_DUPFD_CLOEXEC, 1050);
-  if (c_hi < 0) c_hi = fcntl(c, F_DUPFD_CLOEXEC, 32);
   close(c);
   c = -1;
-  if (c_lo < 0 || c_hi < 0) { perror("EVFILT_SOCK dup: dup/F_DUPFD_CLOEXEC"); goto out; }
+  if (c_lo < 0 || c_hi < 1050) { perror("EVFILT_SOCK dup: dup/F_DUPFD_CLOEXEC"); goto out; }
   struct kevent64_s regs[2] = {
       {.ident = (uint64_t)c_lo, .filter = sock_filter, .flags = EV_ADD | EV_ONESHOT, .fflags = connected | disconnected},
       {.ident = (uint64_t)c_hi, .filter = sock_filter, .flags = EV_ADD | EV_ONESHOT, .fflags = connected | disconnected},
@@ -407,6 +407,25 @@ static int evfilt_sock_through_dup(void) {
   }
   if (seen != 3) { printf("EVFILT_SOCK dup: ready %d of 3 (lo=%d hi=%d)\n", seen, c_lo, c_hi); goto out; }
   s = accept(ls, NULL, NULL);
+  // Connected AF_UNIX SOCK_STREAM socketpair duplicated above 1024 must report connect and disconnect.
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0) { perror("EVFILT_SOCK dup: socketpair"); goto out; }
+  sp_hi = fcntl(sp[0], F_DUPFD_CLOEXEC, 1050);
+  if (sp_hi < 1050) { perror("EVFILT_SOCK dup: unix F_DUPFD_CLOEXEC"); goto out; }
+  ev = (struct kevent64_s){.ident = (uint64_t)sp_hi, .filter = sock_filter,
+                           .flags = EV_ADD | EV_CLEAR | EV_DISPATCH, .fflags = connected | disconnected};
+  if (kevent64(kq, &ev, 1, &ev, 1, 0, &wait) != 1 || ev.filter != sock_filter || !(ev.fflags & connected)) {
+    printf("EVFILT_SOCK dup: high unix socketpair missed NOTE_CONNECTED (fd=%d)\n", sp_hi);
+    goto out;
+  }
+  ev = (struct kevent64_s){.ident = (uint64_t)sp_hi, .filter = sock_filter,
+                           .flags = EV_ADD | EV_ENABLE | EV_CLEAR | EV_DISPATCH, .fflags = disconnected};
+  if (kevent64(kq, &ev, 1, NULL, 0, 0, NULL) != 0) { perror("EVFILT_SOCK dup: unix re-arm"); goto out; }
+  close(sp[1]);
+  sp[1] = -1;
+  if (kevent64(kq, NULL, 0, &ev, 1, 0, &wait) != 1 || ev.filter != sock_filter || !(ev.fflags & disconnected)) {
+    printf("EVFILT_SOCK dup: high unix socketpair missed NOTE_DISCONNECTED (fd=%d)\n", sp_hi);
+    goto out;
+  }
   // Release a connected socket's fileport, then reuse its private descriptor for an unconnected stream.
   fileport_t fp = MACH_PORT_NULL;
   if (fileport_makeport(c_lo, &fp)) { perror("EVFILT_SOCK dup: fileport connected"); goto out; }
@@ -425,6 +444,9 @@ static int evfilt_sock_through_dup(void) {
   bad = 0;
 out:
   printf("EVFILT_SOCK through dup: %s\n", bad ? "failed" : "ok");
+  if (sp_hi >= 0) close(sp_hi);
+  if (sp[1] >= 0) close(sp[1]);
+  if (sp[0] >= 0) close(sp[0]);
   if (u2 >= 0) close(u2);
   if (u >= 0) close(u);
   if (s >= 0) close(s);

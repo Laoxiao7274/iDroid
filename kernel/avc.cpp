@@ -526,7 +526,7 @@ int create(unsigned type, Ref allocator, Ref* out) { return create_decoder(type,
 int create_hevc(unsigned type, Ref allocator, Ref* out) { return create_decoder(type, allocator, out, true); }
 
 namespace {
-void register_mac_decoders() {
+bool register_rated_decoder(unsigned codec, Factory factory) {
   auto cfStr = symbol<Ref (*)(Ref, const char*, uint32_t)>("CFStringCreateWithCString");
   auto cfNum = symbol<Ref (*)(Ref, long, const void*)>("CFNumberCreate");
   auto cfDict = symbol<Ref (*)(Ref, Ref*, Ref*, long, Ref, Ref)>("CFDictionaryCreate");
@@ -534,7 +534,7 @@ void register_mac_decoders() {
   auto keyCb = symbol<Ref>("kCFTypeDictionaryKeyCallBacks");
   auto valCb = symbol<Ref>("kCFTypeDictionaryValueCallBacks");
   auto cfTrue = symbol<Ref*>("kCFBooleanTrue");
-  if (!cfStr || !cfNum || !cfDict || !cfRel || !keyCb || !valCb || !cfTrue || !*cfTrue) return;
+  if (!cfStr || !cfNum || !cfDict || !cfRel || !keyCb || !valCb || !cfTrue || !*cfTrue) return false;
 
   constexpr uint32_t kUtf8 = 0x08000100u;
   int32_t rating = 500;  // above AppleH264SW (200), VCPHEVC (default), and AppleVideoDecoder (400)
@@ -552,14 +552,31 @@ void register_mac_decoders() {
   if (kHw) cfRel(kHw);
   if (kSandbox) cfRel(kSandbox);
   if (vRating) cfRel(vRating);
-  if (!info) return;
+  if (!info) return false;
 
   auto reg = reinterpret_cast<int (*)(unsigned, Ref, Factory)>(active.registration);
-  if ((requested & kAvc) && reg(0x61766331u /*avc1*/, info, create) == 0)
-    registered.fetch_or(kAvc, std::memory_order_release);
+  const bool ok = reg(codec, info, factory) == 0;
   cfRel(info);
+  return ok;
+}
+
+void register_mac_decoders() {
+  if ((requested & kAvc) && register_rated_decoder(0x61766331u /*avc1*/, create))
+    registered.fetch_or(kAvc, std::memory_order_release);
 }
 }  // namespace
+
+int register_ios_hevc(unsigned type, Ref info, void* original_factory) {
+  auto reg = reinterpret_cast<int (*)(unsigned, Ref, Factory)>(active.registration);
+  // Keep Apple's built-in VCPHEVCDecoder registered so ImageIO/CMPhoto HEIC still
+  // images (including monochrome alpha channels and decoder property queries) fall
+  // back to it instead of failing when create_hevc declines them.
+  int rc = reg(type, info, reinterpret_cast<Factory>(original_factory));
+  if (rc != 0) return rc;
+  if (register_rated_decoder(0x68766331u /*hvc1*/, create_hevc))
+    registered.fetch_or(kHevc, std::memory_order_release);
+  return rc;
+}
 
 int mac_create_session(void* a0, void* a1, void* a2, void* a3, void* a4, void* a5, void* a6) {
   int expected = 0;

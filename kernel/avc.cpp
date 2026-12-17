@@ -9,6 +9,7 @@
 // On this arm64e cache CMBaseClassVersion is pointer-aligned. The emulator only
 // selects this implementation for the cache and registration in kernel/avc.h.
 #include "avc.h"
+#include "log.h"
 
 namespace idroid::avc {
 namespace {
@@ -526,6 +527,19 @@ int create(unsigned type, Ref allocator, Ref* out) { return create_decoder(type,
 int create_hevc(unsigned type, Ref allocator, Ref* out) { return create_decoder(type, allocator, out, true); }
 
 namespace {
+void log_line(const char* msg, Size len) {
+#ifdef __aarch64__
+  register long x0 asm("x0") = kLogFd;
+  register long x1 asm("x1") = reinterpret_cast<long>(msg);
+  register long x2 asm("x2") = static_cast<long>(len);
+  register long x8 asm("x8") = 64;  // Linux aarch64 __NR_write
+  asm volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory");
+#else
+  (void)msg;
+  (void)len;
+#endif
+}
+
 bool register_rated_decoder(unsigned codec, Factory factory) {
   auto cfStr = symbol<Ref (*)(Ref, const char*, uint32_t)>("CFStringCreateWithCString");
   auto cfNum = symbol<Ref (*)(Ref, long, const void*)>("CFNumberCreate");
@@ -573,8 +587,12 @@ int register_ios_hevc(unsigned type, Ref info, void* original_factory) {
   // back to it instead of failing when create_hevc declines them.
   int rc = reg(type, info, reinterpret_cast<Factory>(original_factory));
   if (rc != 0) return rc;
-  if (register_rated_decoder(0x68766331u /*hvc1*/, create_hevc))
-    registered.fetch_or(kHevc, std::memory_order_release);
+  if (register_rated_decoder(0x68766331u /*hvc1*/, create_hevc)) {
+    if (!(registered.fetch_or(kHevc, std::memory_order_release) & kHevc)) {
+      static constexpr char kMsg[] = "ikernel: registered Android HEVC decoder\n";
+      log_line(kMsg, sizeof(kMsg) - 1);
+    }
+  }
   return rc;
 }
 

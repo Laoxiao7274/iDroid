@@ -1120,13 +1120,16 @@ bool probe_hit(ucontext_t* uc) {
                  m.regs[2] == avc::active.hevc_factory &&
                  !avc::ios_hevc_hooked.exchange(true, std::memory_order_acq_rel)) {
         redirect_ios_hevc = true;
-        logf("ikernel: registered Android HEVC decoder");
+        logf("ikernel: registering Android HEVC decoder");
       }
     }
   }
-  if (g_probe_busy.test_and_set(std::memory_order_acquire)) {
+  auto apply_redirect = [&]() {
     if (redirect_mac_create) m.pc = reinterpret_cast<uintptr_t>(&avc::mac_create_session);
     else if (redirect_ios_hevc) m.pc = reinterpret_cast<uintptr_t>(&avc::register_ios_hevc);
+  };
+  if (g_probe_busy.test_and_set(std::memory_order_acquire)) {
+    apply_redirect();
     return true;
   }
   ReleaseProbe release;
@@ -1162,8 +1165,7 @@ bool probe_hit(ucontext_t* uc) {
         memcpy(&p.next_orig, reinterpret_cast<void*>(p.addr + 4), 4);
         p.rearm_armed = poke(p.addr + 4, kRearmBrk);
       }
-      if (redirect_mac_create) m.pc = reinterpret_cast<uintptr_t>(&avc::mac_create_session);
-      else if (redirect_ios_hevc) m.pc = reinterpret_cast<uintptr_t>(&avc::register_ios_hevc);
+      apply_redirect();
       return true;
     }
     if (m.pc == p.addr + 4 && p.rearm_armed) {
@@ -1178,7 +1180,10 @@ bool probe_hit(ucontext_t* uc) {
       uint32_t now;
       if (saved && (saved & 0xffe0001f) != 0xd4200000 && vm::range_in_guest(m.pc, 4)) {
         memcpy(&now, reinterpret_cast<void*>(m.pc), 4);
-        if (now == saved) return true;
+        if (now == saved) {
+          if (m.pc == p.addr) apply_redirect();
+          return true;
+        }
       }
     }
   }

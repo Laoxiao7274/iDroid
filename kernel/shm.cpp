@@ -365,6 +365,13 @@ void init() {
   void* p = mmap(nullptr, kArenaSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, fd, 0);
   if (p == MAP_FAILED) fatal("shared arena: mmap");
   close(fd);
+#ifdef MADV_DONTDUMP
+  // Exclude the 8 GiB sparse memfd arena from Linux core dumps: when
+  // RLIMIT_CORE is unlimited (for example inside Docker containers),
+  // elf_core_dump() would otherwise read all 8 GiB, faulting zero holes into
+  // unreclaimable shmem and OOM-killing the container.
+  madvise(p, kArenaSize, MADV_DONTDUMP);
+#endif
   g_base = static_cast<uint8_t*>(p);
   g_hdr = reinterpret_cast<Header*>(g_base);
   new (g_hdr) Header();

@@ -50,6 +50,7 @@
 #include "../../kernel/tcp_endpoints.h"
 #include "../../kernel/trap.h"
 #include "../../kernel/vm.h"
+#include "../../kernel/wifi.h"
 
 static std::string test_root = "/";
 static uint32_t route_addr;  // the IPv4 source address, 0 when there is no route
@@ -107,8 +108,13 @@ namespace torch {
 bool is_inherited_writable(int) { return false; }
 bool is_writable_fd(int) { return false; }
 }  // namespace torch
+static bool mock_wifi_enabled;
+static wifi::Report mock_wifi_report{};
 namespace wifi {
-bool enabled() { return false; }
+bool enabled() { return mock_wifi_enabled; }
+void current(Report* out) {
+  if (out) *out = mock_wifi_report;
+}
 int open_kev_socket() { return -1; }
 void on_fd_closed(int) {}
 }  // namespace wifi
@@ -2155,9 +2161,41 @@ int main() {
     trap::net_fd_closed(nfd);
     close(nfd);
 
+    // Even when the virtual Wi-Fi bridge reports a matching associated link,
+    // a stale network-dns.lock means Android's publisher exited and must not
+    // synthesize Wi-Fi flags; once network-dns.lock is absent (ENOENT), report
+    // Wi-Fi only when the effective route IPv4 matches the Wi-Fi report, and
+    // keep unknown transport on mismatched sources (e.g. VPN) or lookup errors.
+    mock_wifi_enabled = true;
+    mock_wifi_report = {};
+    mock_wifi_report.powered = 1;
+    mock_wifi_report.associated = 1;
+    mock_wifi_report.ipv4_addr = active_src;
+    const auto locked_exit_route = trap::network_route();
+    check("associated Wi-Fi does not synthesize flags while network-dns.lock exists",
+          locked_exit_route.addr == active_src && !locked_exit_route.flags &&
+          locked_exit_route.functional_type() == 0);
+    unlink(lock_file.c_str());
+    const auto linux_wifi_route = trap::network_route();
+    check("standalone host without network-dns.lock reports Wi-Fi for matching IPv4",
+          linux_wifi_route.addr == active_src && linux_wifi_route.routed() &&
+          !linux_wifi_route.expensive() && linux_wifi_route.functional_type() == 3);
+    mock_wifi_report.ipv4_addr = htonl(0xc0a80132u);
+    const auto mismatched_route = trap::network_route();
+    check("associated Wi-Fi with mismatched IPv4 keeps unknown transport (e.g. VPN route)",
+          mismatched_route.addr == active_src && !mismatched_route.flags &&
+          mismatched_route.functional_type() == 0);
+    mock_wifi_report.ipv4_addr = active_src;
+    test_root = dns_file + "/root";  // dns_file is a regular file -> access() fails with ENOTDIR
+    const auto lookup_err_route = trap::network_route();
+    check("non-ENOENT network-dns.lock lookup error keeps unknown transport",
+          lookup_err_route.addr == active_src && !lookup_err_route.flags &&
+          lookup_err_route.functional_type() == 0);
+    mock_wifi_enabled = false;
+    mock_wifi_report = {};
+
     route_addr = saved_route;
     test_root = saved_root;
-    unlink(lock_file.c_str());
     unlink(v4_file.c_str());
     unlink(dns_file.c_str());
     rmdir(root_dir.c_str());

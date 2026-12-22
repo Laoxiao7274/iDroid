@@ -79,7 +79,27 @@ namespace { bool dns_publisher_alive(); }
 // During a handover, never take another source's gateway or transport.
 NetworkRoute network_route() {
   NetworkRoute route{net_ipv4_source()};
-  if (!route.addr || !dns_publisher_alive()) return route;
+  if (!route.addr) return route;
+  if (!dns_publisher_alive()) {
+    // Standalone Linux hosts have no Android NetworkLink publisher or
+    // network-dns.lock. When the lock file is genuinely absent (ENOENT) and
+    // the enabled Wi-Fi bridge reports an associated link whose IPv4 address
+    // matches the effective route source, report Wi-Fi transport (3) instead
+    // of IFRTYPE_FUNCTIONAL_UNKNOWN (0). Mismatched sources (e.g. a VPN
+    // route while Wi-Fi stays associated) and lock lookup errors stay unknown.
+    char lock_path[path::kMax + 32];
+    int llen = snprintf(lock_path, sizeof lock_path, "%s/../network-dns.lock", path::root());
+    if (llen > 0 && static_cast<size_t>(llen) < sizeof lock_path &&
+        access(lock_path, F_OK) != 0 && errno == ENOENT && wifi::enabled()) {
+      wifi::Report report{};
+      wifi::current(&report);
+      if (report.powered && report.associated &&
+          report.ipv4_addr != 0 && report.ipv4_addr == route.addr) {
+        route.flags = 4u | 2u;
+      }
+    }
+    return route;
+  }
   char file[path::kMax + 32];
   int flen = snprintf(file, sizeof file, "%s/../network-v4", path::root());
   if (flen < 0 || static_cast<size_t>(flen) >= sizeof file) return route;

@@ -392,11 +392,16 @@ void* alloc_impl(size_t n, bool zero_fill) {
       Hold h(g_hdr->classes[c].lock);
       if ((b = g_hdr->classes[c].head)) {
         g_hdr->classes[c].head = b->next;
+        punched = (b->size & kPunchedBit) != 0;
       }
     }
     if (!b) {
       const int batch = (size <= 1024) ? 4 : 1;
       Hold h(g_hdr->lock);
+      if (size >= 65536 && size > g_page) {
+        const uint64_t mask = g_page - 1;
+        g_hdr->bump = (g_hdr->bump + mask) & ~mask;
+      }
       uint64_t total = size * static_cast<uint64_t>(batch);
       if (g_hdr->bump + total > kArenaSize) total = size;
       if (g_hdr->bump + total <= kArenaSize) {
@@ -425,6 +430,7 @@ void* alloc_impl(size_t n, bool zero_fill) {
         Hold ch(g_hdr->classes[c].lock);
         if ((b = g_hdr->classes[c].head)) {
           g_hdr->classes[c].head = b->next;
+          punched = (b->size & kPunchedBit) != 0;
         }
       }
       if (!b) fatal("shared arena exhausted");
@@ -491,11 +497,14 @@ void free(void* p) {
   // Give a large block's pages back to the memfd (before the lock: it is still the
   // caller's alone); the block stays reusable without re-faulting zeroed pages.
   bool punched = false;
-  if (!small && b->size > g_page) {
+  const bool reclaim_small = small && b->size >= 65536 && b->size > g_page &&
+                             (reinterpret_cast<uintptr_t>(b) & (g_page - 1)) == 0;
+  if ((!small || reclaim_small) && b->size > g_page) {
     punched = madvise(reinterpret_cast<uint8_t*>(b) + g_page, b->size - g_page, MADV_REMOVE) == 0;
   }
   if (small) {
     Hold h(g_hdr->classes[c].lock);
+    if (punched) b->size |= kPunchedBit;
     b->next = g_hdr->classes[c].head;
     g_hdr->classes[c].head = b;
   } else {
